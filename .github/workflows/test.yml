@@ -41,7 +41,23 @@ jobs:
           node-version: "24"
           working-directory: fixtures/minimal
 
+      # Regression guard: the actionlint step runs Python from the checkout, so
+      # checkout-local modules must never shadow the stdlib extractor or the
+      # checksum-verified Pyflakes wheel. These untracked files fail loudly if
+      # either is ever imported from the working directory again.
+      - name: Plant checkout-local Python modules
+        run: |
+          printf 'raise SystemExit("checkout-local zipfile.py was imported")\n' > zipfile.py
+          mkdir -p pyflakes
+          printf 'raise SystemExit("checkout-local pyflakes was imported")\n' > pyflakes/__init__.py
+
       - name: quality composite
         uses: ./quality
         with:
           github-token: ${{ secrets.GITHUB_TOKEN }}
+
+      # actionlint only invokes Pyflakes for `shell: python` steps, so call the
+      # shim directly from the checkout to prove it loads the verified wheel.
+      # The path tracks ACTIONLINT_VERSION in quality/action.yml.
+      - name: Pyflakes shim ignores checkout-local modules
+        run: printf 'import os\n' | "$RUNNER_TEMP/actionlint-1.7.12/pyflakes" | grep -q "imported but unused"

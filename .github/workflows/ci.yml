@@ -176,15 +176,19 @@ jobs:
             --output "$workdir/$pyflakes_wheel"
           echo "f742a7dbd0d9cb9ea41e9a24a918996e8170c799fa528688d40dd582c8265f4f  $workdir/$pyflakes_wheel" \
             | sha256sum --check --status
-          python3 -m zipfile --extract "$workdir/$pyflakes_wheel" "$workdir/python"
+          # Isolated mode (-I) keeps the checkout (the current directory) and
+          # PYTHON* env vars off sys.path, so a repo-local zipfile.py or pyflakes
+          # package can't shadow the stdlib extractor or the verified wheel. The
+          # shim resolves the wheel relative to its own absolute path.
+          python3 -I -m zipfile --extract "$workdir/$pyflakes_wheel" "$workdir/python"
           cat > "$workdir/pyflakes" <<'PYFLAKES'
           #!/bin/sh
-          exec python3 -m pyflakes "$@"
+          exec python3 -I -c 'import sys; sys.path.insert(0, sys.argv.pop(1)); from pyflakes.api import main; main(prog="pyflakes")' "$(dirname "$0")/python" "$@"
           PYFLAKES
           chmod +x "$workdir/pyflakes"
 
           "$workdir/actionlint" -version
-          PYTHONPATH="$workdir/python" "$workdir/actionlint" -oneline \
+          "$workdir/actionlint" -oneline \
             -shellcheck="$workdir/shellcheck-v${SHELLCHECK_VERSION}/shellcheck" \
             -pyflakes="$workdir/pyflakes"
 
