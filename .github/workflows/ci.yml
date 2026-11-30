@@ -109,22 +109,84 @@ jobs:
         run: bun run check
 
       - name: Spell-check (typos)
-        uses: crate-ci/typos@bee27e3a4fd1ea2111cf90ab89cd076c870fce14 # v1.48.0
+        uses: crate-ci/typos@276087d9a4f06398b3e04825487805e2d7375888 # v1.52.2
 
       - name: Secret scan (gitleaks)
         uses: gitleaks/gitleaks-action@e0c47f4f8be36e29cdc102c57e68cb5cbf0e8d1e # v3.0.0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GITLEAKS_LICENSE: ${{ secrets.gitleaks-license }}
+          GITLEAKS_VERSION: "8.30.1"
 
-      # Kept in sync with the quality composite: reporter/filter_mode avoid the
-      # GitHub API entirely, so a transient 503 can't red a clean gate.
+      # This setup is mirrored in the quality composite because the reusable
+      # workflow cannot resolve composite-relative files from its source repo.
+      # Provision all three linters under RUNNER_TEMP. This avoids mutating a
+      # persistent self-hosted runner and supports the same Linux x64/arm64
+      # runners as the previous Docker action. The pinned upstream release
+      # digests are checked before extracting either binary or wheel.
       - name: Lint workflows (actionlint)
-        uses: reviewdog/action-actionlint@6fb7acc99f4a1008869fa8a0f09cfca740837d9d # v1.72.0
-        with:
-          fail_level: error
-          reporter: local
-          filter_mode: nofilter
+        shell: bash
+        env:
+          ACTIONLINT_VERSION: "1.7.12"
+          SHELLCHECK_VERSION: "0.11.0"
+          PYFLAKES_VERSION: "3.4.0"
+        run: |
+          set -euo pipefail
+          case "$RUNNER_OS/$RUNNER_ARCH" in
+            Linux/X64)
+              actionlint_arch=amd64
+              actionlint_sha256=8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8
+              shellcheck_arch=x86_64
+              shellcheck_sha256=8c3be12b05d5c177a04c29e3c78ce89ac86f1595681cab149b65b97c4e227198
+              ;;
+            Linux/ARM64)
+              actionlint_arch=arm64
+              actionlint_sha256=325e971b6ba9bfa504672e29be93c24981eeb1c07576d730e9f7c8805afff0c6
+              shellcheck_arch=aarch64
+              shellcheck_sha256=12b331c1d2db6b9eb13cfca64306b1b157a86eb69db83023e261eaa7e7c14588
+              ;;
+            *)
+              echo "::error::The pinned linters support Linux x64 and Linux arm64 runners"
+              exit 1
+              ;;
+          esac
+
+          workdir="$RUNNER_TEMP/actionlint-$ACTIONLINT_VERSION"
+          mkdir -p "$workdir"
+          actionlint_archive="actionlint_${ACTIONLINT_VERSION}_linux_${actionlint_arch}.tar.gz"
+          curl --fail --location --silent --show-error \
+            "https://github.com/rhysd/actionlint/releases/download/v${ACTIONLINT_VERSION}/${actionlint_archive}" \
+            --output "$workdir/$actionlint_archive"
+          echo "$actionlint_sha256  $workdir/$actionlint_archive" \
+            | sha256sum --check --status
+          tar --extract --file "$workdir/$actionlint_archive" --directory "$workdir" actionlint
+
+          shellcheck_archive="shellcheck-v${SHELLCHECK_VERSION}.linux.${shellcheck_arch}.tar.xz"
+          curl --fail --location --silent --show-error \
+            "https://github.com/koalaman/shellcheck/releases/download/v${SHELLCHECK_VERSION}/${shellcheck_archive}" \
+            --output "$workdir/$shellcheck_archive"
+          echo "$shellcheck_sha256  $workdir/$shellcheck_archive" \
+            | sha256sum --check --status
+          tar --extract --xz --file "$workdir/$shellcheck_archive" --directory "$workdir" \
+            "shellcheck-v${SHELLCHECK_VERSION}/shellcheck"
+
+          pyflakes_wheel="pyflakes-${PYFLAKES_VERSION}-py2.py3-none-any.whl"
+          curl --fail --location --silent --show-error \
+            "https://files.pythonhosted.org/packages/c2/2f/81d580a0fb83baeb066698975cb14a618bdbed7720678566f1b046a95fe8/pyflakes-${PYFLAKES_VERSION}-py2.py3-none-any.whl" \
+            --output "$workdir/$pyflakes_wheel"
+          echo "f742a7dbd0d9cb9ea41e9a24a918996e8170c799fa528688d40dd582c8265f4f  $workdir/$pyflakes_wheel" \
+            | sha256sum --check --status
+          python3 -m zipfile --extract "$workdir/$pyflakes_wheel" "$workdir/python"
+          cat > "$workdir/pyflakes" <<'PYFLAKES'
+          #!/bin/sh
+          exec python3 -m pyflakes "$@"
+          PYFLAKES
+          chmod +x "$workdir/pyflakes"
+
+          "$workdir/actionlint" -version
+          PYTHONPATH="$workdir/python" "$workdir/actionlint" -oneline \
+            -shellcheck="$workdir/shellcheck-v${SHELLCHECK_VERSION}/shellcheck" \
+            -pyflakes="$workdir/pyflakes"
 
       - name: Typecheck
         run: bun run typecheck

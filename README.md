@@ -119,8 +119,13 @@ repo-local config when present (`_typos.toml`/`typos.toml`/`.typos.toml`,
 history.
 
 actionlint findings print to the job log as `file:line:col` rather than as
-inline PR annotations — the annotating reporter needs the GitHub API to fetch
-the PR diff, and a transient 503 there would red an otherwise clean gate.
+inline PR annotations. The action downloads the official rhysd/actionlint
+1.7.12 Linux x64 or arm64 release and verifies its pinned SHA-256 before
+extracting or running it. ShellCheck 0.11.0 and Pyflakes 3.4.0 are installed
+under the runner's temporary directory from checksum-pinned upstream assets,
+then enabled as actionlint's embedded script checks. No package installation
+changes the runner host. Current reusable workflow and consumer runners are
+Linux x64 or arm64.
 
 ```yaml
 - uses: actions/checkout@<sha>
