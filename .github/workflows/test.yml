@@ -41,23 +41,53 @@ jobs:
           node-version: "24"
           working-directory: fixtures/minimal
 
-      # Regression guard: the actionlint step runs Python from the checkout, so
-      # checkout-local modules must never shadow the stdlib extractor or the
-      # checksum-verified Pyflakes wheel. These untracked files fail loudly if
-      # either is ever imported from the working directory again.
-      - name: Plant checkout-local Python modules
+      # Simulate unavailable host Python and check that checkout-local modules
+      # cannot shadow the extractor or the verified wheel.
+      - name: Plant Python regression fixtures
         run: |
           printf 'raise SystemExit("checkout-local zipfile.py was imported")\n' > zipfile.py
           mkdir -p pyflakes
           printf 'raise SystemExit("checkout-local pyflakes was imported")\n' > pyflakes/__init__.py
+          mkdir -p "$RUNNER_TEMP/no-host-python"
+          printf '#!/bin/sh\nexit 127\n' > "$RUNNER_TEMP/no-host-python/python3"
+          chmod +x "$RUNNER_TEMP/no-host-python/python3"
+          echo "$RUNNER_TEMP/no-host-python" >> "$GITHUB_PATH"
 
       - name: quality composite
         uses: ./quality
         with:
           github-token: ${{ secrets.GITHUB_TOKEN }}
 
-      # actionlint only invokes Pyflakes for `shell: python` steps, so call the
-      # shim directly from the checkout to prove it loads the verified wheel.
-      # The path tracks ACTIONLINT_VERSION in quality/action.yml.
-      - name: Pyflakes shim ignores checkout-local modules
-        run: printf 'import os\n' | "$RUNNER_TEMP/actionlint-1.7.12/pyflakes" | grep -q "imported but unused"
+      - name: Verify workflow lint severity and Python isolation
+        shell: bash
+        run: |
+          workdir="$RUNNER_TEMP/actionlint-1.7.12"
+          warning_workflow=$(cat <<'WORKFLOW'
+          name: Lint severity fixture
+          on: push
+          jobs:
+            lint:
+              runs-on: ubuntu-latest
+              steps:
+                - shell: bash
+                  run: |
+                    unused_variable=example
+                    echo ok
+          WORKFLOW
+          )
+          lint=("$workdir/python/bin/python3" -I -S "$workdir/lint-workflows.py" -)
+          output=$(printf '%s\n' "$warning_workflow" | "${lint[@]}")
+          printf '%s\n' "$output"
+          grep -q 'SC2034:warning:' <<< "$output"
+
+          status=0
+          output=$(printf '%s\n' "$warning_workflow" '      - shell: python' '        run: import os' | "${lint[@]}") || status=$?
+          printf '%s\n' "$output"
+          test "$status" -eq 1
+          grep -q 'imported but unused.*\[pyflakes\]' <<< "$output"
+
+          status=0
+          output=$(printf '%s\n' "$warning_workflow" '      - shell: bash' '        run: if then' | "${lint[@]}") || status=$?
+          printf '%s\n' "$output"
+          test "$status" -eq 1
+          grep -Eq 'SC[0-9]+:error:' <<< "$output"

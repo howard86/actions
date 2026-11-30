@@ -77,30 +77,32 @@ runs:
         GITLEAKS_CONFIG: ${{ steps.gitleaks.outputs.config }}
         GITLEAKS_VERSION: "8.30.1"
 
-    # Provision all three linters under RUNNER_TEMP. This avoids mutating a
-    # persistent self-hosted runner and supports the same Linux x64/arm64
-    # runners as the previous Docker action. The pinned upstream release
-    # digests are checked before extracting either binary or wheel.
+    # Provision the linters and Python under RUNNER_TEMP. Verify each upstream
+    # archive before extraction, without changing the runner's toolchain.
     - name: Lint workflows (actionlint)
       shell: bash
       env:
         ACTIONLINT_VERSION: "1.7.12"
         SHELLCHECK_VERSION: "0.11.0"
         PYFLAKES_VERSION: "3.4.0"
+        PYTHON_VERSION: "3.14.10"
+        PYTHON_BUILD: "20261124"
       run: |
         set -euo pipefail
         case "$RUNNER_OS/$RUNNER_ARCH" in
           Linux/X64)
             actionlint_arch=amd64
             actionlint_sha256=8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8
-            shellcheck_arch=x86_64
-            shellcheck_sha256=8c3be12b05d5c177a04c29e3c78ce89ac86f1595681cab149b65b97c4e227198
+            linux_arch=x86_64
+            shellcheck_sha256=b7af85e41cc99489dcc21d66c6d5f3685138f06d34651e6d34b42ec6d54fe6f6
+            python_sha256=73ee0629c19e9f87077f318cd50d7e703137c274479ce8e8fd5723e75c86c9bc
             ;;
           Linux/ARM64)
             actionlint_arch=arm64
             actionlint_sha256=325e971b6ba9bfa504672e29be93c24981eeb1c07576d730e9f7c8805afff0c6
-            shellcheck_arch=aarch64
-            shellcheck_sha256=12b331c1d2db6b9eb13cfca64306b1b157a86eb69db83023e261eaa7e7c14588
+            linux_arch=aarch64
+            shellcheck_sha256=68a8133197a50beb8803f8d42f9908d1af1c5540d4bb05fdfca8c1fa47decefc
+            python_sha256=2f5df923b202f9054b665c4b4c6ee3fc08bf1ec46cc640bb68ec52aecc658d30
             ;;
           *)
             echo "::error::The pinned linters support Linux x64 and Linux arm64 runners"
@@ -118,14 +120,22 @@ runs:
           | sha256sum --check --status
         tar --extract --file "$workdir/$actionlint_archive" --directory "$workdir" actionlint
 
-        shellcheck_archive="shellcheck-v${SHELLCHECK_VERSION}.linux.${shellcheck_arch}.tar.xz"
+        shellcheck_archive="shellcheck-v${SHELLCHECK_VERSION}.linux.${linux_arch}.tar.gz"
         curl --fail --location --silent --show-error \
           "https://github.com/koalaman/shellcheck/releases/download/v${SHELLCHECK_VERSION}/${shellcheck_archive}" \
           --output "$workdir/$shellcheck_archive"
         echo "$shellcheck_sha256  $workdir/$shellcheck_archive" \
           | sha256sum --check --status
-        tar --extract --xz --file "$workdir/$shellcheck_archive" --directory "$workdir" \
+        tar --extract --gzip --file "$workdir/$shellcheck_archive" --directory "$workdir" --strip-components=1 \
           "shellcheck-v${SHELLCHECK_VERSION}/shellcheck"
+
+        python_archive="cpython-${PYTHON_VERSION}+${PYTHON_BUILD}-${linux_arch}-unknown-linux-gnu-install_only_stripped.tar.gz"
+        curl --fail --location --silent --show-error \
+          "https://github.com/astral-sh/python-build-standalone/releases/download/${PYTHON_BUILD}/${python_archive}" \
+          --output "$workdir/$python_archive"
+        echo "$python_sha256  $workdir/$python_archive" | sha256sum --check --status
+        tar --extract --gzip --file "$workdir/$python_archive" --directory "$workdir"
+        python="$workdir/python/bin/python3"
 
         pyflakes_wheel="pyflakes-${PYFLAKES_VERSION}-py2.py3-none-any.whl"
         curl --fail --location --silent --show-error \
@@ -133,18 +143,43 @@ runs:
           --output "$workdir/$pyflakes_wheel"
         echo "f742a7dbd0d9cb9ea41e9a24a918996e8170c799fa528688d40dd582c8265f4f  $workdir/$pyflakes_wheel" \
           | sha256sum --check --status
-        # Isolated mode (-I) keeps the checkout (the current directory) and
-        # PYTHON* env vars off sys.path, so a repo-local zipfile.py or pyflakes
-        # package can't shadow the stdlib extractor or the verified wheel. The
-        # shim resolves the wheel relative to its own absolute path.
-        python3 -I -m zipfile --extract "$workdir/$pyflakes_wheel" "$workdir/python"
+        # Isolated mode keeps the checkout and PYTHON* variables out of imports.
+        "$python" -I -S -m zipfile --extract "$workdir/$pyflakes_wheel" "$workdir/pyflakes-package"
         cat > "$workdir/pyflakes" <<'PYFLAKES'
         #!/bin/sh
-        exec python3 -I -c 'import sys; sys.path.insert(0, sys.argv.pop(1)); from pyflakes.api import main; main(prog="pyflakes")' "$(dirname "$0")/python" "$@"
+        workdir=$(dirname "$0")
+        exec "$workdir/python/bin/python3" -I -S -c 'import sys; sys.path.insert(0, sys.argv.pop(1)); from pyflakes.api import main; main(prog="pyflakes")' "$workdir/pyflakes-package" "$@"
         PYFLAKES
         chmod +x "$workdir/pyflakes"
 
+        # Keep the previous reporter's warning and info exceptions.
+        cat > "$workdir/lint-workflows.py" <<'LINT'
+        import json
+        import re
+        import subprocess
+        import sys
+        from pathlib import Path
+
+        workdir = Path(__file__).resolve().parent
+        result = subprocess.run([
+            workdir / "actionlint", "-format", "{{json .}}",
+            "-shellcheck=" + str(workdir / "shellcheck"),
+            "-pyflakes=" + str(workdir / "pyflakes"),
+            *sys.argv[1:],
+        ], stdout=subprocess.PIPE)
+        if result.returncode not in (0, 1):
+            sys.stdout.buffer.write(result.stdout)
+            sys.exit(result.returncode)
+
+        diagnostics = json.loads(result.stdout)
+        shellcheck_advisory = re.compile(r"^shellcheck reported issue in this script: SC\d+:(warning|info):")
+        blocking = result.returncode == 1 and not diagnostics
+        for item in diagnostics:
+            print("{filepath}:{line}:{column}: {message} [{kind}]".format(**item))
+            if item["kind"] != "shellcheck" or not shellcheck_advisory.match(item["message"]):
+                blocking = True
+        sys.exit(blocking)
+        LINT
+
         "$workdir/actionlint" -version
-        "$workdir/actionlint" -oneline \
-          -shellcheck="$workdir/shellcheck-v${SHELLCHECK_VERSION}/shellcheck" \
-          -pyflakes="$workdir/pyflakes"
+        "$python" -I -S "$workdir/lint-workflows.py"

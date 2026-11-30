@@ -121,11 +121,12 @@ history.
 actionlint findings print to the job log as `file:line:col` rather than as
 inline PR annotations. The action downloads the official rhysd/actionlint
 1.7.12 Linux x64 or arm64 release and verifies its pinned SHA-256 before
-extracting or running it. ShellCheck 0.11.0 and Pyflakes 3.4.0 are installed
-under the runner's temporary directory from checksum-pinned upstream assets,
-then enabled as actionlint's embedded script checks. No package installation
-changes the runner host. Current reusable workflow and consumer runners are
-Linux x64 or arm64.
+extracting or running it. ShellCheck 0.11.0, Pyflakes 3.4.0, and CPython 3.14.10
+are installed under the runner's temporary directory from checksum-pinned
+upstream assets. The temporary Python runtime runs Pyflakes in isolation.
+ShellCheck warnings and informational findings are logged and the gate passes
+when those are the only findings. The linters support Linux x64 and arm64
+runners with glibc.
 
 ```yaml
 - uses: actions/checkout@<sha>
