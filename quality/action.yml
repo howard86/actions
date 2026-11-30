@@ -45,7 +45,7 @@ runs:
         echo "config=$config" >> "$GITHUB_OUTPUT"
 
     - name: Spell-check (typos)
-      uses: crate-ci/typos@bee27e3a4fd1ea2111cf90ab89cd076c870fce14 # v1.48.0
+      uses: crate-ci/typos@276087d9a4f06398b3e04825487805e2d7375888 # v1.52.2
       with:
         config: ${{ steps.typos.outputs.config }}
 
@@ -75,17 +75,111 @@ runs:
         GITHUB_TOKEN: ${{ inputs.github-token }}
         GITLEAKS_LICENSE: ${{ inputs.gitleaks-license }}
         GITLEAKS_CONFIG: ${{ steps.gitleaks.outputs.config }}
+        GITLEAKS_VERSION: "8.30.1"
 
-    # actionlint itself needs no GitHub API. reviewdog's default github-pr-check
-    # reporter fetches the PR diff to filter findings to changed files, so a
-    # transient api.github.com 503 reds this gate even when every workflow is
-    # clean. local + nofilter keeps the identical pass/fail with zero API calls;
-    # findings print to the job log with file:line:col instead of as inline PR
-    # annotations. nofilter is required -- the local reporter demands a -diff
-    # flag it cannot obtain under any diff-based filter mode.
+    # Provision the linters and Python under RUNNER_TEMP. Verify each upstream
+    # archive before extraction, without changing the runner's toolchain.
     - name: Lint workflows (actionlint)
-      uses: reviewdog/action-actionlint@6fb7acc99f4a1008869fa8a0f09cfca740837d9d # v1.72.0
-      with:
-        fail_level: error
-        reporter: local
-        filter_mode: nofilter
+      shell: bash
+      env:
+        ACTIONLINT_VERSION: "1.7.12"
+        SHELLCHECK_VERSION: "0.11.0"
+        PYFLAKES_VERSION: "3.4.0"
+        PYTHON_VERSION: "3.14.10"
+        PYTHON_BUILD: "20261124"
+      run: |
+        set -euo pipefail
+        case "$RUNNER_OS/$RUNNER_ARCH" in
+          Linux/X64)
+            actionlint_arch=amd64
+            actionlint_sha256=8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8
+            linux_arch=x86_64
+            shellcheck_sha256=b7af85e41cc99489dcc21d66c6d5f3685138f06d34651e6d34b42ec6d54fe6f6
+            python_sha256=73ee0629c19e9f87077f318cd50d7e703137c274479ce8e8fd5723e75c86c9bc
+            ;;
+          Linux/ARM64)
+            actionlint_arch=arm64
+            actionlint_sha256=325e971b6ba9bfa504672e29be93c24981eeb1c07576d730e9f7c8805afff0c6
+            linux_arch=aarch64
+            shellcheck_sha256=68a8133197a50beb8803f8d42f9908d1af1c5540d4bb05fdfca8c1fa47decefc
+            python_sha256=2f5df923b202f9054b665c4b4c6ee3fc08bf1ec46cc640bb68ec52aecc658d30
+            ;;
+          *)
+            echo "::error::The pinned linters support Linux x64 and Linux arm64 runners"
+            exit 1
+            ;;
+        esac
+
+        workdir="$RUNNER_TEMP/actionlint-$ACTIONLINT_VERSION"
+        mkdir -p "$workdir"
+        actionlint_archive="actionlint_${ACTIONLINT_VERSION}_linux_${actionlint_arch}.tar.gz"
+        curl --fail --location --silent --show-error \
+          "https://github.com/rhysd/actionlint/releases/download/v${ACTIONLINT_VERSION}/${actionlint_archive}" \
+          --output "$workdir/$actionlint_archive"
+        echo "$actionlint_sha256  $workdir/$actionlint_archive" \
+          | sha256sum --check --status
+        tar --extract --file "$workdir/$actionlint_archive" --directory "$workdir" actionlint
+
+        shellcheck_archive="shellcheck-v${SHELLCHECK_VERSION}.linux.${linux_arch}.tar.gz"
+        curl --fail --location --silent --show-error \
+          "https://github.com/koalaman/shellcheck/releases/download/v${SHELLCHECK_VERSION}/${shellcheck_archive}" \
+          --output "$workdir/$shellcheck_archive"
+        echo "$shellcheck_sha256  $workdir/$shellcheck_archive" \
+          | sha256sum --check --status
+        tar --extract --gzip --file "$workdir/$shellcheck_archive" --directory "$workdir" --strip-components=1 \
+          "shellcheck-v${SHELLCHECK_VERSION}/shellcheck"
+
+        python_archive="cpython-${PYTHON_VERSION}+${PYTHON_BUILD}-${linux_arch}-unknown-linux-gnu-install_only_stripped.tar.gz"
+        curl --fail --location --silent --show-error \
+          "https://github.com/astral-sh/python-build-standalone/releases/download/${PYTHON_BUILD}/${python_archive}" \
+          --output "$workdir/$python_archive"
+        echo "$python_sha256  $workdir/$python_archive" | sha256sum --check --status
+        tar --extract --gzip --file "$workdir/$python_archive" --directory "$workdir"
+        python="$workdir/python/bin/python3"
+
+        pyflakes_wheel="pyflakes-${PYFLAKES_VERSION}-py2.py3-none-any.whl"
+        curl --fail --location --silent --show-error \
+          "https://files.pythonhosted.org/packages/c2/2f/81d580a0fb83baeb066698975cb14a618bdbed7720678566f1b046a95fe8/pyflakes-${PYFLAKES_VERSION}-py2.py3-none-any.whl" \
+          --output "$workdir/$pyflakes_wheel"
+        echo "f742a7dbd0d9cb9ea41e9a24a918996e8170c799fa528688d40dd582c8265f4f  $workdir/$pyflakes_wheel" \
+          | sha256sum --check --status
+        # Isolated mode keeps the checkout and PYTHON* variables out of imports.
+        "$python" -I -S -m zipfile --extract "$workdir/$pyflakes_wheel" "$workdir/pyflakes-package"
+        cat > "$workdir/pyflakes" <<'PYFLAKES'
+        #!/bin/sh
+        workdir=$(dirname "$0")
+        exec "$workdir/python/bin/python3" -I -S -c 'import sys; sys.path.insert(0, sys.argv.pop(1)); from pyflakes.api import main; main(prog="pyflakes")' "$workdir/pyflakes-package" "$@"
+        PYFLAKES
+        chmod +x "$workdir/pyflakes"
+
+        # Keep the previous reporter's warning and info exceptions.
+        cat > "$workdir/lint-workflows.py" <<'LINT'
+        import json
+        import re
+        import subprocess
+        import sys
+        from pathlib import Path
+
+        workdir = Path(__file__).resolve().parent
+        result = subprocess.run([
+            workdir / "actionlint", "-format", "{{json .}}",
+            "-shellcheck=" + str(workdir / "shellcheck"),
+            "-pyflakes=" + str(workdir / "pyflakes"),
+            *sys.argv[1:],
+        ], stdout=subprocess.PIPE)
+        if result.returncode not in (0, 1):
+            sys.stdout.buffer.write(result.stdout)
+            sys.exit(result.returncode)
+
+        diagnostics = json.loads(result.stdout)
+        shellcheck_advisory = re.compile(r"^shellcheck reported issue in this script: SC\d+:(warning|info):")
+        blocking = result.returncode == 1 and not diagnostics
+        for item in diagnostics:
+            print("{filepath}:{line}:{column}: {message} [{kind}]".format(**item))
+            if item["kind"] != "shellcheck" or not shellcheck_advisory.match(item["message"]):
+                blocking = True
+        sys.exit(blocking)
+        LINT
+
+        "$workdir/actionlint" -version
+        "$python" -I -S "$workdir/lint-workflows.py"
