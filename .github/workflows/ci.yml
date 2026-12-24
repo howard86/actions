@@ -1,6 +1,6 @@
 # Reusable CI workflow for Bun + Turbo monorepos.
-# These steps deliberately duplicate the `setup` and `quality` composites
-# inline. A relative `./setup` reference would resolve against the *caller's*
+# This workflow keeps its GitHub-hosted setup and quality steps inline.
+# A relative `./setup` reference would resolve against the *caller's*
 # checkout (not this repo), and the full-ref form `howard86/actions/setup@<ref>`
 # can't pin to this commit's own in-flight SHA — a moving/older ref would either
 # defeat the SHA-pinning this repo exists to enforce or test stale composites.

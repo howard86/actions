@@ -53,15 +53,50 @@ jobs:
           chmod +x "$RUNNER_TEMP/no-host-python/python3"
           echo "$RUNNER_TEMP/no-host-python" >> "$GITHUB_PATH"
 
+      - name: Prepare local tool archive fixture
+        env:
+          CI_TOOLS_DIR: ${{ runner.temp }}/ci-tools
+        run: |
+          set -euo pipefail
+          mkdir -p "$CI_TOOLS_DIR/archives"
+          curl --fail --location --silent --show-error \
+            https://github.com/rhysd/actionlint/releases/download/v1.7.12/actionlint_1.7.12_linux_amd64.tar.gz \
+            --output "$CI_TOOLS_DIR/archives/actionlint_1.7.12_linux_amd64.tar.gz"
+          printf 'corrupt local archive\n' > "$CI_TOOLS_DIR/archives/shellcheck-v0.11.0.linux.x86_64.tar.gz"
+          echo "CI_TOOLS_DIR=$CI_TOOLS_DIR" >> "$GITHUB_ENV"
+          echo "UPSTREAM_CURL=$(command -v curl)" >> "$GITHUB_ENV"
+          mkdir -p "$RUNNER_TEMP/archive-probe"
+          cat > "$RUNNER_TEMP/archive-probe/curl" <<'CURL'
+          #!/bin/bash
+          for arg in "$@"; do
+            case "$arg" in
+              https://*/actionlint_1.7.12_linux_amd64.tar.gz)
+                echo 'The verified local actionlint archive should avoid a download' >&2
+                exit 1
+                ;;
+              https://*/shellcheck-v0.11.0.linux.x86_64.tar.gz)
+                printf '%s\n' "$arg" >> "$RUNNER_TEMP/shellcheck-download"
+                ;;
+            esac
+          done
+          exec "$UPSTREAM_CURL" "$@"
+          CURL
+          chmod +x "$RUNNER_TEMP/archive-probe/curl"
+          echo "$RUNNER_TEMP/archive-probe" >> "$GITHUB_PATH"
+
       - name: quality composite
         uses: ./quality
-        with:
-          github-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Verify Gitleaks merge history
+        run: |
+          bash .github/tests/gitleaks-history.sh \
+            "$RUNNER_TEMP/gitleaks-8.30.1/gitleaks" "$RUNNER_TEMP/gitleaks-history-fixture"
 
       - name: Verify workflow lint severity and Python isolation
         shell: bash
         run: |
           workdir="$RUNNER_TEMP/actionlint-1.7.12"
+          test -s "$RUNNER_TEMP/shellcheck-download"
           warning_workflow=$(cat <<'WORKFLOW'
           name: Lint severity fixture
           on: push
