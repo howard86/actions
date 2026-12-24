@@ -3,14 +3,14 @@
 Shared GitHub Actions for Bun + Turbo monorepos. This repo is the single source
 of truth for third-party action versions — consumers reference the building
 blocks here instead of pinning `actions/checkout`, `oven-sh/setup-bun`,
-`crate-ci/typos`, `gitleaks/gitleaks-action`, etc. in every repo.
+`crate-ci/typos`, and other tools in every repo.
 
 It exposes two layers:
 
 - **Composite actions** — `setup` and `quality` — step-level building blocks you
   drop into your own jobs.
 - **A reusable workflow** — `.github/workflows/ci.yml` — the batteries-included
-  full-CI job: the same setup and quality steps inlined, plus the `bun run`
+  full-CI job: setup and quality checks for GitHub-hosted runners, plus the `bun run`
   gates (`check`, `typecheck`, `knip`, `test`, `build`). Adopt it wholesale for
   a simple repo, or use the composites à la carte for a complex one — note the
   gates, `knip` included, exist only in the workflow, not in any composite.
@@ -118,12 +118,12 @@ repo-local config when present (`_typos.toml`/`typos.toml`/`.typos.toml`,
 `quality/configs/`. **Check out with `fetch-depth: 0`** so gitleaks can scan
 history.
 
-actionlint findings print to the job log as `file:line:col` rather than as
-inline PR annotations. The action downloads the official rhysd/actionlint
-1.7.12 Linux x64 or arm64 release and verifies its pinned SHA-256 before
-extracting or running it. ShellCheck 0.11.0, Pyflakes 3.4.0, and CPython 3.14.10
-are installed under the runner's temporary directory from checksum-pinned
-upstream assets. The temporary Python runtime runs Pyflakes in isolation.
+Gitleaks 8.30.1 prints redacted findings in the job log and fails the check
+when it finds secrets. Actionlint findings print to the job log as
+`file:line:col`. Actionlint 1.7.12, ShellCheck 0.11.0, Pyflakes 3.4.0, and
+CPython 3.14.10 are installed under the runner's temporary directory from
+checksum-pinned upstream assets. The temporary Python runtime runs Pyflakes
+in isolation.
 ShellCheck warnings and informational findings are logged and the gate passes
 when those are the only findings. The linters support Linux x64 and arm64
 runners with glibc.
@@ -133,16 +133,23 @@ runners with glibc.
   with:
     fetch-depth: 0
 - uses: howard86/actions/quality@<sha> # v2.0.0
-  with:
-    github-token: ${{ secrets.GITHUB_TOKEN }}
 ```
 
 | Input | Required | Default | Notes |
 |-------|----------|---------|-------|
-| `github-token` | yes | — | Pass `secrets.GITHUB_TOKEN` (gitleaks needs it). |
-| `gitleaks-license` | no | `""` | gitleaks org/enterprise license. |
+| `github-token` | no | `""` | Unused compatibility input retained for existing callers. |
+| `gitleaks-license` | no | `""` | Unused compatibility input retained for existing callers. |
 | `typos-config` | no | `""` | Override config path. |
 | `gitleaks-config` | no | `""` | Override config path. |
+
+## Runner-local tools
+
+`CI_TOOLS_DIR` defaults to `/opt/ci-tools`. The `quality` composite verifies
+local archives in `$CI_TOOLS_DIR/archives` using their exact upstream
+filenames and pinned SHA-256 checksums. Missing or corrupt archives use the
+upstream download path. The `setup` composite copies
+`$CI_TOOLS_DIR/bun/<version>/bun` when `packageManager` pins the exact Bun
+version. The pinned setup-bun action handles other version requests.
 
 ## Repo layout
 

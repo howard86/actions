@@ -7,10 +7,11 @@ description: >-
 
 inputs:
   github-token:
-    description: Token for gitleaks (pass secrets.GITHUB_TOKEN).
-    required: true
+    description: Unused compatibility input. Gitleaks runs locally without the GitHub API.
+    required: false
+    default: ""
   gitleaks-license:
-    description: GITLEAKS_LICENSE for gitleaks-action org/enterprise use.
+    description: Unused compatibility input. Gitleaks runs locally without a license.
     required: false
     default: ""
   typos-config:
@@ -44,13 +45,42 @@ runs:
         fi
         echo "config=$config" >> "$GITHUB_OUTPUT"
 
+    - name: Provision verified typos
+      if: runner.os == 'Linux'
+      shell: bash
+      env:
+        # Keep this version and its checksums in sync with the action pin below.
+        TYPOS_VERSION: "1.52.2"
+      run: |
+        set -euo pipefail
+        tools_dir="${CI_TOOLS_DIR:-/opt/ci-tools}"
+        case "$RUNNER_ARCH" in
+          X64) typos_arch=x86_64; typos_sha256=3b13d1291281d39d01822e54035636487a7a0f228e70097899b1e33aeb0e7e93 ;;
+          ARM64) typos_arch=aarch64; typos_sha256=f2f54b567f5f4688f000f1bf85c585ee22cce3b55befc9418bcdd4c5adc16595 ;;
+          *) exit 0 ;;
+        esac
+        archive="typos-v${TYPOS_VERSION}-${typos_arch}-unknown-linux-musl.tar.gz"
+        local_archive="$tools_dir/archives/$archive"
+        if [ -f "$local_archive" ] && echo "$typos_sha256  $local_archive" | sha256sum --check --status; then
+          archive_path="$local_archive"
+        else
+          if [ -f "$local_archive" ]; then
+            echo "::warning::Local archive $archive has the wrong checksum, downloading it"
+          fi
+          archive_path="$RUNNER_TEMP/$archive"
+          curl --fail --location --silent --show-error \
+            "https://github.com/crate-ci/typos/releases/download/v${TYPOS_VERSION}/${archive}" \
+            --output "$archive_path"
+          echo "$typos_sha256  $archive_path" | sha256sum --check --status
+        fi
+        tar --extract --gzip --file "$archive_path" --directory "$RUNNER_TEMP" ./typos
+
     - name: Spell-check (typos)
       uses: crate-ci/typos@276087d9a4f06398b3e04825487805e2d7375888 # v1.52.2
       with:
         config: ${{ steps.typos.outputs.config }}
 
-    # gitleaks-action loads config from the GITLEAKS_CONFIG env var, so a
-    # concrete path is always resolved (repo-local or bundled fallback).
+    # A concrete path is always resolved (repo-local or bundled fallback).
     - name: Resolve gitleaks config
       id: gitleaks
       shell: bash
@@ -70,12 +100,87 @@ runs:
         echo "config=$config" >> "$GITHUB_OUTPUT"
 
     - name: Secret scan (gitleaks)
-      uses: gitleaks/gitleaks-action@e0c47f4f8be36e29cdc102c57e68cb5cbf0e8d1e # v3.0.0
+      shell: bash
       env:
-        GITHUB_TOKEN: ${{ inputs.github-token }}
-        GITLEAKS_LICENSE: ${{ inputs.gitleaks-license }}
         GITLEAKS_CONFIG: ${{ steps.gitleaks.outputs.config }}
+        PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        PUSH_BEFORE_SHA: ${{ github.event.before }}
+        PUSH_AFTER_SHA: ${{ github.event.after }}
         GITLEAKS_VERSION: "8.30.1"
+        GITLEAKS_X64_SHA256: "551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb"
+        GITLEAKS_ARM64_SHA256: "e4a487ee7ccd7d3a7f7ec08657610aa3606637dab924210b3aee62570fb4b080"
+      run: |
+        set -euo pipefail
+        if [ "$GITHUB_EVENT_NAME" = push ] && [ "$PUSH_AFTER_SHA" = 0000000000000000000000000000000000000000 ]; then
+          echo "Ref deletion has no commits to scan"
+          exit 0
+        fi
+        tools_dir="${CI_TOOLS_DIR:-/opt/ci-tools}"
+        case "$RUNNER_OS/$RUNNER_ARCH" in
+          Linux/X64) gitleaks_arch=x64; gitleaks_sha256="$GITLEAKS_X64_SHA256" ;;
+          Linux/ARM64) gitleaks_arch=arm64; gitleaks_sha256="$GITLEAKS_ARM64_SHA256" ;;
+          *) echo "::error::Gitleaks supports Linux x64 and Linux arm64 runners"; exit 1 ;;
+        esac
+        archive="gitleaks_${GITLEAKS_VERSION}_linux_${gitleaks_arch}.tar.gz"
+        workdir="$RUNNER_TEMP/gitleaks-$GITLEAKS_VERSION"
+        mkdir -p "$workdir"
+        local_archive="$tools_dir/archives/$archive"
+        if [ -f "$local_archive" ] && echo "$gitleaks_sha256  $local_archive" | sha256sum --check --status; then
+          archive_path="$local_archive"
+        else
+          if [ -f "$local_archive" ]; then
+            echo "::warning::Local archive $archive has the wrong checksum, downloading it"
+          fi
+          archive_path="$workdir/$archive"
+          curl --fail --location --silent --show-error \
+            "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/${archive}" \
+            --output "$archive_path"
+        fi
+        echo "$gitleaks_sha256  $archive_path" | sha256sum --check --status
+        tar --extract --gzip --file "$archive_path" --directory "$workdir" gitleaks
+        gitleaks="$workdir/gitleaks"
+
+        # Include merge resolutions without replaying either parent's changes.
+        log_opts=(--diff-merges=remerge)
+        if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
+          if ! [[ "$PR_BASE_SHA" =~ ^[0-9a-f]{40}$ && "$PR_HEAD_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::Pull request scan endpoints are unavailable"
+            exit 1
+          fi
+          log_opts+=("$PR_BASE_SHA..$PR_HEAD_SHA")
+        elif [ "$GITHUB_EVENT_NAME" = push ]; then
+          if ! [[ "$PUSH_AFTER_SHA" =~ ^[0-9a-f]{40}$ ]] ||
+            ! git rev-parse --verify "$PUSH_AFTER_SHA^{commit}" >/dev/null; then
+            echo "::error::Push scan endpoint is unavailable"
+            exit 1
+          fi
+          if [[ "$PUSH_BEFORE_SHA" =~ ^[0-9a-f]{40}$ ]] &&
+            git merge-base --is-ancestor "$PUSH_BEFORE_SHA" "$PUSH_AFTER_SHA" 2>/dev/null; then
+            log_opts+=("$PUSH_BEFORE_SHA..$PUSH_AFTER_SHA")
+          else
+            first=$(jq -er '.commits | arrays | if length == 0 then "" else .[0].id end | strings' \
+              "$GITHUB_EVENT_PATH")
+            if [ -z "$first" ]; then
+              log_opts+=(-1 "$PUSH_AFTER_SHA")
+            elif ! [[ "$first" =~ ^[0-9a-f]{40}$ ]] ||
+              ! git merge-base --is-ancestor "$first" "$PUSH_AFTER_SHA"; then
+              echo "::error::First pushed commit is unavailable or outside the push history"
+              exit 1
+            elif parent=$(git rev-parse --verify "$first^" 2>/dev/null); then
+              log_opts+=("$parent..$PUSH_AFTER_SHA")
+            else
+              log_opts+=("$PUSH_AFTER_SHA")
+            fi
+          fi
+        else
+          log_opts+=(--all)
+        fi
+        if ! commits=$(git rev-list --max-count=1 "${log_opts[@]}" --) || [ -z "$commits" ]; then
+          echo "::error::Gitleaks scan range is empty or unavailable"
+          exit 1
+        fi
+        "$gitleaks" detect --source . --redact --config "$GITLEAKS_CONFIG" -v --log-opts="${log_opts[*]}"
 
     # Provision the linters and Python under RUNNER_TEMP. Verify each upstream
     # archive before extraction, without changing the runner's toolchain.
@@ -112,35 +217,47 @@ runs:
 
         workdir="$RUNNER_TEMP/actionlint-$ACTIONLINT_VERSION"
         mkdir -p "$workdir"
+
+        download_or_local() {
+          local archive_name="$1" archive_sha256="$2" archive_url="$3"
+          local destination="$workdir/$archive_name"
+          local local_archive="${CI_TOOLS_DIR:-/opt/ci-tools}/archives/$archive_name"
+          if [ -f "$local_archive" ] && echo "$archive_sha256  $local_archive" | sha256sum --check --status; then
+            echo "Using local archive $archive_name"
+            cp "$local_archive" "$destination"
+            return
+          fi
+          if [ -f "$local_archive" ]; then
+            echo "::warning::Local archive $archive_name has the wrong checksum, downloading it"
+          fi
+          curl --fail --location --silent --show-error "$archive_url" --output "$destination"
+        }
+
         actionlint_archive="actionlint_${ACTIONLINT_VERSION}_linux_${actionlint_arch}.tar.gz"
-        curl --fail --location --silent --show-error \
-          "https://github.com/rhysd/actionlint/releases/download/v${ACTIONLINT_VERSION}/${actionlint_archive}" \
-          --output "$workdir/$actionlint_archive"
+        download_or_local "$actionlint_archive" "$actionlint_sha256" \
+          "https://github.com/rhysd/actionlint/releases/download/v${ACTIONLINT_VERSION}/${actionlint_archive}"
         echo "$actionlint_sha256  $workdir/$actionlint_archive" \
           | sha256sum --check --status
         tar --extract --file "$workdir/$actionlint_archive" --directory "$workdir" actionlint
 
         shellcheck_archive="shellcheck-v${SHELLCHECK_VERSION}.linux.${linux_arch}.tar.gz"
-        curl --fail --location --silent --show-error \
-          "https://github.com/koalaman/shellcheck/releases/download/v${SHELLCHECK_VERSION}/${shellcheck_archive}" \
-          --output "$workdir/$shellcheck_archive"
+        download_or_local "$shellcheck_archive" "$shellcheck_sha256" \
+          "https://github.com/koalaman/shellcheck/releases/download/v${SHELLCHECK_VERSION}/${shellcheck_archive}"
         echo "$shellcheck_sha256  $workdir/$shellcheck_archive" \
           | sha256sum --check --status
         tar --extract --gzip --file "$workdir/$shellcheck_archive" --directory "$workdir" --strip-components=1 \
           "shellcheck-v${SHELLCHECK_VERSION}/shellcheck"
 
         python_archive="cpython-${PYTHON_VERSION}+${PYTHON_BUILD}-${linux_arch}-unknown-linux-gnu-install_only_stripped.tar.gz"
-        curl --fail --location --silent --show-error \
-          "https://github.com/astral-sh/python-build-standalone/releases/download/${PYTHON_BUILD}/${python_archive}" \
-          --output "$workdir/$python_archive"
+        download_or_local "$python_archive" "$python_sha256" \
+          "https://github.com/astral-sh/python-build-standalone/releases/download/${PYTHON_BUILD}/${python_archive}"
         echo "$python_sha256  $workdir/$python_archive" | sha256sum --check --status
         tar --extract --gzip --file "$workdir/$python_archive" --directory "$workdir"
         python="$workdir/python/bin/python3"
 
         pyflakes_wheel="pyflakes-${PYFLAKES_VERSION}-py2.py3-none-any.whl"
-        curl --fail --location --silent --show-error \
-          "https://files.pythonhosted.org/packages/c2/2f/81d580a0fb83baeb066698975cb14a618bdbed7720678566f1b046a95fe8/pyflakes-${PYFLAKES_VERSION}-py2.py3-none-any.whl" \
-          --output "$workdir/$pyflakes_wheel"
+        download_or_local "$pyflakes_wheel" "f742a7dbd0d9cb9ea41e9a24a918996e8170c799fa528688d40dd582c8265f4f" \
+          "https://files.pythonhosted.org/packages/c2/2f/81d580a0fb83baeb066698975cb14a618bdbed7720678566f1b046a95fe8/pyflakes-${PYFLAKES_VERSION}-py2.py3-none-any.whl"
         echo "f742a7dbd0d9cb9ea41e9a24a918996e8170c799fa528688d40dd582c8265f4f  $workdir/$pyflakes_wheel" \
           | sha256sum --check --status
         # Isolated mode keeps the checkout and PYTHON* variables out of imports.
