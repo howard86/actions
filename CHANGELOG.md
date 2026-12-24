@@ -1,5 +1,12 @@
 # Changelog
 
+## [2.1.0](https://github.com/howard86/actions/compare/v2.0.2...v2.1.0) (2026-12-24)
+
+
+### Features
+
+* use local, verified tools on self-hosted runners ([#29](https://github.com/howard86/actions/issues/29)) ([d1d7d03](https://github.com/howard86/actions/commit/d1d7d030d23a434a659112d96c437c573f4e6b53))
+
 ## [2.0.2](https://github.com/howard86/actions/compare/v2.0.1...v2.0.2) (2026-07-22)
 
 
