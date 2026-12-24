@@ -109,6 +109,7 @@ caches, and runs a frozen install. Assumes the repo is already checked out.
 | `working-directory` | `"."` | Directory holding `package.json` / `bun.lock`. The Bun version is read from that `package.json` (`packageManager` / `engines.bun`). |
 | `cache-bun` | `"true"` | Restore/save `~/.bun/install/cache`. Set `"false"` on sticky self-hosted runners. |
 | `cache-turbo` | `"true"` | Restore/save `.turbo`. Turbo key is lockfile + turbo config + ref (not `github.sha` or package manifests — Turbo hashes its own task inputs). |
+| `expect-turbo-remote-cache` | `"false"` | Set to `"true"` on self-hosted runners that require `TURBO_API` and `TURBO_TOKEN`. Setup warns if either setting is missing. |
 
 ## Composite: `quality`
 

@@ -102,6 +102,7 @@ runs:
     - name: Secret scan (gitleaks)
       shell: bash
       env:
+        ACTION_PATH: ${{ github.action_path }}
         GITLEAKS_CONFIG: ${{ steps.gitleaks.outputs.config }}
         PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
         PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
@@ -139,48 +140,7 @@ runs:
         fi
         echo "$gitleaks_sha256  $archive_path" | sha256sum --check --status
         tar --extract --gzip --file "$archive_path" --directory "$workdir" gitleaks
-        gitleaks="$workdir/gitleaks"
-
-        # Include merge resolutions without replaying either parent's changes.
-        log_opts=(--diff-merges=remerge)
-        if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
-          if ! [[ "$PR_BASE_SHA" =~ ^[0-9a-f]{40}$ && "$PR_HEAD_SHA" =~ ^[0-9a-f]{40}$ ]]; then
-            echo "::error::Pull request scan endpoints are unavailable"
-            exit 1
-          fi
-          log_opts+=("$PR_BASE_SHA..$PR_HEAD_SHA")
-        elif [ "$GITHUB_EVENT_NAME" = push ]; then
-          if ! [[ "$PUSH_AFTER_SHA" =~ ^[0-9a-f]{40}$ ]] ||
-            ! git rev-parse --verify "$PUSH_AFTER_SHA^{commit}" >/dev/null; then
-            echo "::error::Push scan endpoint is unavailable"
-            exit 1
-          fi
-          if [[ "$PUSH_BEFORE_SHA" =~ ^[0-9a-f]{40}$ ]] &&
-            git merge-base --is-ancestor "$PUSH_BEFORE_SHA" "$PUSH_AFTER_SHA" 2>/dev/null; then
-            log_opts+=("$PUSH_BEFORE_SHA..$PUSH_AFTER_SHA")
-          else
-            first=$(jq -er '.commits | arrays | if length == 0 then "" else .[0].id end | strings' \
-              "$GITHUB_EVENT_PATH")
-            if [ -z "$first" ]; then
-              log_opts+=(-1 "$PUSH_AFTER_SHA")
-            elif ! [[ "$first" =~ ^[0-9a-f]{40}$ ]] ||
-              ! git merge-base --is-ancestor "$first" "$PUSH_AFTER_SHA"; then
-              echo "::error::First pushed commit is unavailable or outside the push history"
-              exit 1
-            elif parent=$(git rev-parse --verify "$first^" 2>/dev/null); then
-              log_opts+=("$parent..$PUSH_AFTER_SHA")
-            else
-              log_opts+=("$PUSH_AFTER_SHA")
-            fi
-          fi
-        else
-          log_opts+=(--all)
-        fi
-        if ! commits=$(git rev-list --max-count=1 "${log_opts[@]}" --) || [ -z "$commits" ]; then
-          echo "::error::Gitleaks scan range is empty or unavailable"
-          exit 1
-        fi
-        "$gitleaks" detect --source . --redact --config "$GITLEAKS_CONFIG" -v --log-opts="${log_opts[*]}"
+        bash "$ACTION_PATH/scan-git-history.sh" "$workdir/gitleaks"
 
     # Provision the linters and Python under RUNNER_TEMP. Verify each upstream
     # archive before extraction, without changing the runner's toolchain.

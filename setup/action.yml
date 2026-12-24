@@ -24,6 +24,10 @@ inputs:
     description: Restore/save the Turbo local cache under .turbo.
     required: false
     default: "true"
+  expect-turbo-remote-cache:
+    description: Warn on self-hosted runners if TURBO_API or TURBO_TOKEN is missing.
+    required: false
+    default: "false"
 
 runs:
   using: composite
@@ -45,13 +49,12 @@ runs:
         ln -sfn bun "$HOME/.bun/bin/bunx"
 
     - name: Warn about missing Turbo cache credentials
+      if: runner.environment == 'self-hosted' && inputs.expect-turbo-remote-cache == 'true'
       shell: bash
-      env:
-        RUNNER_ENVIRONMENT: ${{ runner.environment }}
       run: |
         # Cache settings can come from the runner process environment.
-        if [ "$RUNNER_ENVIRONMENT" = self-hosted ] && [ -n "${BUN_INSTALL_CACHE_DIR:-}" ] && { [ -z "${TURBO_API:-}" ] || [ -z "${TURBO_TOKEN:-}" ]; }; then
-          echo '::warning::Self-hosted runner has BUN_INSTALL_CACHE_DIR but no in-cluster Turbo cache credentials. Run make deploy in runner-group to fix this.'
+        if [ -z "${TURBO_API:-}" ] || [ -z "${TURBO_TOKEN:-}" ]; then
+          echo '::warning::This self-hosted runner expects a Turbo remote cache. Set TURBO_API and TURBO_TOKEN in the runner or job environment.'
         fi
 
     - name: Setup Bun

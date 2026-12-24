@@ -87,6 +87,11 @@ jobs:
       - name: quality composite
         uses: ./quality
 
+      - name: Verify Gitleaks merge history
+        run: |
+          bash .github/tests/gitleaks-history.sh \
+            "$RUNNER_TEMP/gitleaks-8.30.1/gitleaks" "$RUNNER_TEMP/gitleaks-history-fixture"
+
       - name: Verify workflow lint severity and Python isolation
         shell: bash
         run: |
